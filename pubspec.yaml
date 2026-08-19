@@ -1,0 +1,43 @@
+name: cashier_pos
+description: نظام كاشير مطعم محلي لسطح مكتب Windows
+publish_to: none
+version: 2.22.1+29
+
+environment:
+  sdk: ^3.11.5
+
+dependencies:
+  flutter:
+    sdk: flutter
+  shared_preferences: ^2.5.3
+  window_manager: ^0.5.1
+  pdf: ^3.11.3
+  printing: ^5.14.2
+  intl: ^0.20.2
+  file_picker: ^11.0.2
+  excel: ^4.0.6
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  inno_bundle: ^0.11.2
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/fonts/Cairo-Regular.ttf
+    - assets/fonts/Cairo-Bold.ttf
+    - assets/branding/resto.png
+  fonts:
+    - family: Cairo
+      fonts:
+        - asset: assets/fonts/Cairo-Regular.ttf
+        - asset: assets/fonts/Cairo-Bold.ttf
+          weight: 700
+
+inno_bundle:
+  id: 'f887d5f0-4690-1e07-8efc-d16ea7711bfb'
+  publisher: 'RestoPOS'
+  name: 'RestoPOS'
+  vc_redist: true
