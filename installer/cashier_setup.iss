@@ -1,12 +1,12 @@
 [Setup]
 AppId={{B8E7C6A1-4F2D-4A3E-9C1B-2D8F5A6E7C90}
 AppName=RestoPOS
-AppVersion=2.22.1
+AppVersion=2.23.1
 AppPublisher=RestoPOS
 DefaultDirName={autopf}\RestoPOS
 DefaultGroupName=RestoPOS
 OutputDir=..\installer
-OutputBaseFilename=RestoPOS-x86_64-2.22.1+29-Installer
+OutputBaseFilename=RestoPOS-x86_64-2.23.1+31-Installer
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible

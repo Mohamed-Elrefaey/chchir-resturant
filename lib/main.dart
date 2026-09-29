@@ -12,8 +12,9 @@ import 'package:intl/date_symbol_data_local.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
+
+import 'db.dart';
 
 const _background = Color(0xFF081827);
 const _surfaceLow = Color(0xFF101F2E);
@@ -38,11 +39,24 @@ MemoryImage? _decodeMemoryImage(String? encoded) {
   }
 }
 
-List<String> _savedPhoneNumbers(SharedPreferences prefs) {
-  final saved = prefs.getStringList('restaurant_phone_numbers');
+/// Decodes JSON-object entries, skipping any corrupted one so a single bad
+/// record can't blank out an entire screen.
+List<Map<String, dynamic>> _decodeMaps(List<String>? raw) {
+  final result = <Map<String, dynamic>>[];
+  for (final value in raw ?? const <String>[]) {
+    try {
+      final decoded = jsonDecode(value);
+      if (decoded is Map) result.add(Map<String, dynamic>.from(decoded));
+    } catch (_) {}
+  }
+  return result;
+}
+
+List<String> _savedPhoneNumbers(AppDb prefs) {
+  final saved = prefs.safeStringList('restaurant_phone_numbers');
   if (saved != null)
     return saved.where((value) => value.trim().isNotEmpty).toList();
-  final legacy = prefs.getString('restaurant_phones') ?? '';
+  final legacy = prefs.safeString('restaurant_phones') ?? '';
   return legacy
       .split(RegExp(r'[/,،\n]+'))
       .map((value) => value.trim())
@@ -66,35 +80,71 @@ Future<void> main() async {
   runApp(const CashierApp());
 }
 
+ThemeData buildAppTheme() {
+  // fromSeed derives the container surfaces from the orange seed, which renders
+  // cards and dialogs brown against the navy UI; pin them to the palette.
+  final scheme = ColorScheme.fromSeed(
+    seedColor: _primary,
+    brightness: Brightness.dark,
+    surface: _background,
+    surfaceContainerLowest: _background,
+    surfaceContainerLow: _surfaceLow,
+    surfaceContainer: _surface,
+    surfaceContainerHigh: _surfaceHigh,
+    surfaceContainerHighest: _surfaceHighest,
+    outline: _outline,
+    outlineVariant: _outline,
+    onSurfaceVariant: _muted,
+  );
+  return ThemeData(
+    useMaterial3: true,
+    brightness: Brightness.dark,
+    colorScheme: scheme,
+    scaffoldBackgroundColor: _background,
+    fontFamily: 'Cairo',
+    dividerColor: _outline,
+    cardTheme: CardThemeData(
+      color: _surface,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: const BorderSide(color: _outline),
+      ),
+    ),
+    // M3 defaults trailing text to labelSmall (11px), too small for prices.
+    listTileTheme: ListTileThemeData(
+      leadingAndTrailingTextStyle: TextStyle(
+        fontFamily: 'Cairo',
+        fontSize: 15,
+        color: scheme.onSurface,
+      ),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: _surfaceLow,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: _surfaceHigh,
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide.none,
+      ),
+    ),
+  );
+}
+
 class CashierApp extends StatelessWidget {
   const CashierApp({super.key});
 
   @override
   Widget build(BuildContext context) {
-    final scheme = ColorScheme.fromSeed(
-      seedColor: _primary,
-      brightness: Brightness.dark,
-      surface: _background,
-    );
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       title: 'RestoPOS',
-      theme: ThemeData(
-        useMaterial3: true,
-        brightness: Brightness.dark,
-        colorScheme: scheme,
-        scaffoldBackgroundColor: _background,
-        fontFamily: 'Cairo',
-        dividerColor: _outline,
-        inputDecorationTheme: InputDecorationTheme(
-          filled: true,
-          fillColor: _surfaceHigh,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: BorderSide.none,
-          ),
-        ),
-      ),
+      theme: buildAppTheme(),
       home: const Directionality(
         textDirection: ui.TextDirection.rtl,
         child: CashierScreen(),
@@ -341,6 +391,10 @@ class _CashierScreenState extends State<CashierScreen> {
   final _customerName = TextEditingController();
   final _customerAddress = TextEditingController();
   final _customerArea = TextEditingController();
+  final _serviceFeeCtrl = TextEditingController();
+  final _deliveryFeeCtrl = TextEditingController();
+  double? _serviceOverride;
+  double? _deliveryOverride;
   final _shiftFormKey = GlobalKey<FormState>();
   String _category = 'الكل';
   OrderType _orderType = OrderType.takeaway;
@@ -387,33 +441,48 @@ class _CashierScreenState extends State<CashierScreen> {
     _customerName.dispose();
     _customerAddress.dispose();
     _customerArea.dispose();
+    _serviceFeeCtrl.dispose();
+    _deliveryFeeCtrl.dispose();
     super.dispose();
+  }
+
+  void _syncDeliveryFee() {
+    if (_orderType != OrderType.delivery) {
+      _deliveryOverride = null;
+      _deliveryFeeCtrl.clear();
+      return;
+    }
+    final fee = _selectedArea?.fee ?? 0;
+    _deliveryOverride = fee;
+    _deliveryFeeCtrl.text = fee == 0 ? '' : fee.toStringAsFixed(2);
+  }
+
+  void _syncServiceFee() {
+    if (_orderType != OrderType.dineIn) {
+      _serviceOverride = null;
+      _serviceFeeCtrl.clear();
+      return;
+    }
+    _serviceOverride ??= 0;
   }
 
   String _normalizePhone(String value) =>
       value.replaceAll(RegExp(r'[^0-9+]'), '');
 
   Future<void> _restoreCustomers() async {
-    final prefs = await SharedPreferences.getInstance();
-    final values = prefs.getStringList('restaurant_customers') ?? [];
-    final areasRaw = prefs.getStringList('restaurant_areas') ?? [];
-    final areas = areasRaw
-        .map(
-          (value) =>
-              DeliveryArea.fromJson(jsonDecode(value) as Map<String, dynamic>),
-        )
-        .where((area) => area.name.isNotEmpty)
-        .toList();
+    final prefs = await AppDb.getInstance();
+    final customerRows = await prefs.getCustomers();
+    final areaRows = await prefs.getDeliveryAreas();
     if (!mounted) return;
     setState(() {
-      _customers = values
-          .map(
-            (value) =>
-                Customer.fromJson(jsonDecode(value) as Map<String, dynamic>),
-          )
+      _customers = customerRows
+          .map((value) => Customer.fromJson(value))
           .where((customer) => customer.phone.isNotEmpty)
           .toList();
-      _areas = areas;
+      _areas = areaRows
+          .map((value) => DeliveryArea.fromJson(value))
+          .where((area) => area.name.isNotEmpty)
+          .toList();
     });
   }
 
@@ -445,16 +514,13 @@ class _CashierScreenState extends State<CashierScreen> {
     } else {
       _customers[index] = saved;
     }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(
-      'restaurant_customers',
-      _customers.map((item) => jsonEncode(item.toJson())).toList(),
-    );
+    final prefs = await AppDb.getInstance();
+    await prefs.saveCustomer(saved.toJson());
   }
 
   Future<void> _restoreActiveShift() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString('active_cashier_shift');
+    final prefs = await AppDb.getInstance();
+    final raw = prefs.safeString('active_cashier_shift');
     DateTime? startedAt;
     String cashier = '';
     double openingBalance = 0;
@@ -496,7 +562,7 @@ class _CashierScreenState extends State<CashierScreen> {
     final cashier = _cashierName.text.trim();
     setState(() => _startingShift = true);
     try {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await AppDb.getInstance();
       final saved = await prefs.setString(
         'active_cashier_shift',
         jsonEncode({
@@ -534,20 +600,20 @@ class _CashierScreenState extends State<CashierScreen> {
   }
 
   Future<void> _restoreCounter() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await AppDb.getInstance();
     if (!mounted) return;
-    setState(() => _orderNumber = prefs.getInt('next_order_number') ?? 4920);
+    setState(() => _orderNumber = prefs.safeInt('next_order_number') ?? 4920);
   }
 
   Future<void> _restorePrinter() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await AppDb.getInstance();
     if (!mounted) return;
-    final raw = prefs.getStringList('printer_configs') ?? [];
+    final raw = prefs.safeStringList('printer_configs') ?? [];
     setState(() {
       _printerConfigs = raw
           .map((value) => jsonDecode(value) as Map<String, dynamic>)
           .toList();
-      final legacy = prefs.getString('selected_printer_url');
+      final legacy = prefs.safeString('selected_printer_url');
       if (_printerConfigs.isEmpty && legacy != null) {
         _printerConfigs = [
           {
@@ -575,18 +641,18 @@ class _CashierScreenState extends State<CashierScreen> {
   }
 
   Future<void> _restoreProgramClock() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await AppDb.getInstance();
     _programClockOffset = Duration(
-      seconds: prefs.getInt('program_clock_offset_seconds') ?? 0,
+      seconds: prefs.safeInt('program_clock_offset_seconds') ?? 0,
     );
   }
 
   Future<void> _restoreCatalog() async {
-    final prefs = await SharedPreferences.getInstance();
-    final rawProducts = prefs.getStringList('catalog_products');
-    final savedCategories = prefs.getStringList('catalog_categories');
-    final rawAddOns = prefs.getStringList('catalog_addons');
-    final rawCatImages = prefs.getString('catalog_category_images');
+    final prefs = await AppDb.getInstance();
+    final rawProducts = prefs.safeStringList('catalog_products');
+    final savedCategories = prefs.safeStringList('catalog_categories');
+    final rawAddOns = prefs.safeStringList('catalog_addons');
+    final rawCatImages = prefs.safeString('catalog_category_images');
     if (!mounted) return;
     setState(() {
       if (rawProducts != null) {
@@ -625,7 +691,7 @@ class _CashierScreenState extends State<CashierScreen> {
     List<Product> products,
     List<String> updatedCategories,
   ) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await AppDb.getInstance();
     await prefs.setStringList(
       'catalog_products',
       products.map((product) => jsonEncode(product.toJson())).toList(),
@@ -650,7 +716,7 @@ class _CashierScreenState extends State<CashierScreen> {
   }
 
   Future<void> _saveAddOns(List<AddOn> addOns) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await AppDb.getInstance();
     await prefs.setStringList(
       'catalog_addons',
       addOns.map((item) => jsonEncode(item.toJson())).toList(),
@@ -692,9 +758,11 @@ class _CashierScreenState extends State<CashierScreen> {
   }
 
   double get _subtotal => _cart.fold(0, (sum, line) => sum + line.total);
-  double get _service => _orderType == OrderType.dineIn ? _subtotal * .12 : 0;
-  double get _delivery =>
-      _orderType == OrderType.delivery ? (_selectedArea?.fee ?? 0) : 0;
+  double get _service =>
+      _orderType == OrderType.dineIn ? (_serviceOverride ?? 0) : 0;
+  double get _delivery => _orderType == OrderType.delivery
+      ? (_deliveryOverride ?? _selectedArea?.fee ?? 0)
+      : 0;
   double get _total => _subtotal + _service + _delivery;
 
   Future<void> _add(Product product) async {
@@ -973,6 +1041,7 @@ class _CashierScreenState extends State<CashierScreen> {
                 _customerAddress.text = addr.name;
                 _customerArea.text = addr.area;
                 _selectedArea = matchedArea;
+                _syncDeliveryFee();
                 _addingNewAddress = false;
               });
             },
@@ -1021,6 +1090,7 @@ class _CashierScreenState extends State<CashierScreen> {
               setState(() {
                 _selectedArea = area;
                 _customerArea.text = area.name;
+                _syncDeliveryFee();
               });
             },
           ),
@@ -1133,8 +1203,7 @@ class _CashierScreenState extends State<CashierScreen> {
     }
     setState(() => _saving = true);
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final orders = prefs.getStringList('cashier_orders') ?? [];
+      final prefs = await AppDb.getInstance();
       final now = _appNow();
       final order = {
         'number': _orderNumber,
@@ -1164,9 +1233,7 @@ class _CashierScreenState extends State<CashierScreen> {
             )
             .toList(),
       };
-      orders.insert(0, jsonEncode(order));
-      if (orders.length > 500) orders.removeRange(500, orders.length);
-      await prefs.setStringList('cashier_orders', orders);
+      await prefs.saveOrder(order);
       await prefs.setInt('next_order_number', _orderNumber + 1);
       if (_customerPhone.text.trim().isNotEmpty) {
         final addrText = _customerAddress.text.trim();
@@ -1213,6 +1280,10 @@ class _CashierScreenState extends State<CashierScreen> {
         _takeawayCustomerAbsent = false;
         _selectedArea = null;
         _addingNewAddress = false;
+        _serviceOverride = null;
+        _deliveryOverride = null;
+        _serviceFeeCtrl.clear();
+        _deliveryFeeCtrl.clear();
         _saving = false;
       });
       await _printKitchenTickets(
@@ -1264,8 +1335,8 @@ class _CashierScreenState extends State<CashierScreen> {
     final bold = pw.Font.ttf(
       await rootBundle.load('assets/fonts/Cairo-Bold.ttf'),
     );
-    final prefs = await SharedPreferences.getInstance();
-    final logoBase64 = prefs.getString('restaurant_logo_base64');
+    final prefs = await AppDb.getInstance();
+    final logoBase64 = prefs.safeString('restaurant_logo_base64');
     final logo = logoBase64 == null
         ? null
         : pw.MemoryImage(base64Decode(logoBase64));
@@ -1727,10 +1798,10 @@ class _CashierScreenState extends State<CashierScreen> {
     String customerArea = '',
     double areaFee = 0,
   }) async {
-    final prefs = await SharedPreferences.getInstance();
-    final restaurantName = prefs.getString('restaurant_name') ?? 'RestoPOS';
+    final prefs = await AppDb.getInstance();
+    final restaurantName = prefs.safeString('restaurant_name') ?? 'RestoPOS';
     final phoneNumbers = _savedPhoneNumbers(prefs);
-    final logoBase64 = prefs.getString('restaurant_logo_base64');
+    final logoBase64 = prefs.safeString('restaurant_logo_base64');
     final logo = logoBase64 == null
         ? null
         : pw.MemoryImage(base64Decode(logoBase64));
@@ -2050,7 +2121,7 @@ class _CashierScreenState extends State<CashierScreen> {
                         title: Text(name, style: const TextStyle(fontSize: 13)),
                         subtitle: Text(
                           '${_fmtPrice(price)} ج.م × $qty',
-                          style: const TextStyle(fontSize: 11),
+                          style: const TextStyle(fontSize: 12),
                         ),
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -2138,23 +2209,8 @@ class _CashierScreenState extends State<CashierScreen> {
       ),
     );
     if (result == true) {
-      final prefs = await SharedPreferences.getInstance();
-      final allRaw = prefs.getStringList('cashier_orders') ?? [];
-      final allDecoded = allRaw
-          .map((v) => jsonDecode(v) as Map<String, dynamic>)
-          .toList();
-      final idx = allDecoded.indexWhere(
-        (o) =>
-            o['number'] == order['number'] &&
-            o['createdAt'] == order['createdAt'],
-      );
-      if (idx != -1) {
-        allDecoded[idx] = order;
-        await prefs.setStringList(
-          'cashier_orders',
-          allDecoded.map((o) => jsonEncode(o)).toList(),
-        );
-      }
+      final prefs = await AppDb.getInstance();
+      await prefs.saveOrder(order);
     }
     nameCtrl.dispose();
     phoneCtrl.dispose();
@@ -2174,11 +2230,8 @@ class _CashierScreenState extends State<CashierScreen> {
       );
       return;
     }
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getStringList('cashier_orders') ?? [];
-    final allOrders = raw
-        .map((value) => jsonDecode(value) as Map<String, dynamic>)
-        .toList();
+    final prefs = await AppDb.getInstance();
+    final allOrders = await prefs.getOrders();
     final shiftOrders = allOrders
         .where((o) => o['shiftStartedAt'] == startedAt.toIso8601String())
         .toList();
@@ -2356,7 +2409,7 @@ class _CashierScreenState extends State<CashierScreen> {
                                   child: Text(
                                     type,
                                     style: TextStyle(
-                                      fontSize: 11,
+                                      fontSize: 12,
                                       color: typeColor,
                                       fontWeight: FontWeight.bold,
                                     ),
@@ -2376,7 +2429,7 @@ class _CashierScreenState extends State<CashierScreen> {
                                   ),
                                   child: Text(
                                     '${order['customerAddress'] as String? ?? ''}${(order['customerArea'] as String? ?? '').isNotEmpty ? ' (${order['customerArea']})' : ''}',
-                                    style: const TextStyle(fontSize: 11),
+                                    style: const TextStyle(fontSize: 12),
                                     maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
                                   ),
@@ -2389,7 +2442,7 @@ class _CashierScreenState extends State<CashierScreen> {
                                   ),
                                   child: Text(
                                     itemSummary,
-                                    style: const TextStyle(fontSize: 11),
+                                    style: const TextStyle(fontSize: 12),
                                     maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
                                   ),
@@ -2480,31 +2533,10 @@ class _CashierScreenState extends State<CashierScreen> {
                                         );
                                         if (confirm == true) {
                                           final prefs =
-                                              await SharedPreferences.getInstance();
-                                          final allRaw =
-                                              prefs.getStringList(
-                                                'cashier_orders',
-                                              ) ??
-                                              [];
-                                          final allDecoded = allRaw
-                                              .map(
-                                                (v) =>
-                                                    jsonDecode(v)
-                                                        as Map<String, dynamic>,
-                                              )
-                                              .toList();
-                                          allDecoded.removeWhere(
-                                            (o) =>
-                                                o['number'] ==
-                                                    order['number'] &&
-                                                o['createdAt'] ==
-                                                    order['createdAt'],
-                                          );
-                                          await prefs.setStringList(
-                                            'cashier_orders',
-                                            allDecoded
-                                                .map((o) => jsonEncode(o))
-                                                .toList(),
+                                              await AppDb.getInstance();
+                                          await prefs.deleteOrder(
+                                            (order['number'] as num).toInt(),
+                                            order['createdAt'] as String,
                                           );
                                           if (context.mounted) {
                                             Navigator.pop(context);
@@ -2711,7 +2743,7 @@ class _CashierScreenState extends State<CashierScreen> {
   }
 
   Future<void> _savePrinterConfigs() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await AppDb.getInstance();
     await prefs.setStringList(
       'printer_configs',
       _printerConfigs.map(jsonEncode).toList(),
@@ -2884,13 +2916,10 @@ class _CashierScreenState extends State<CashierScreen> {
   Future<void> _closeShift() async {
     final startedAt = _shiftStartedAt;
     if (startedAt == null) return;
-    final prefs = await SharedPreferences.getInstance();
-    final allOrders = (prefs.getStringList('cashier_orders') ?? [])
-        .map((value) => jsonDecode(value) as Map<String, dynamic>)
-        .where(
-          (order) => order['shiftStartedAt'] == startedAt.toIso8601String(),
-        )
-        .toList();
+    final prefs = await AppDb.getInstance();
+    final allOrders = await prefs.getOrdersForShift(
+      startedAt.toIso8601String(),
+    );
     final sales = allOrders.fold<double>(
       0,
       (sum, order) => sum + (order['total'] as num).toDouble(),
@@ -2928,7 +2957,7 @@ class _CashierScreenState extends State<CashierScreen> {
         ) ??
         false;
     if (!confirmed) return;
-    final shifts = prefs.getStringList('cashier_shifts') ?? [];
+    final shifts = prefs.safeStringList('cashier_shifts') ?? [];
     shifts.insert(
       0,
       jsonEncode({
@@ -2994,13 +3023,13 @@ class _CashierScreenState extends State<CashierScreen> {
     final bold = pw.Font.ttf(
       await rootBundle.load('assets/fonts/Cairo-Bold.ttf'),
     );
-    final prefs = await SharedPreferences.getInstance();
-    final restaurantName = prefs.getString('restaurant_name') ?? 'RestoPOS';
-    final address = prefs.getString('restaurant_address') ?? '';
+    final prefs = await AppDb.getInstance();
+    final restaurantName = prefs.safeString('restaurant_name') ?? 'RestoPOS';
+    final address = prefs.safeString('restaurant_address') ?? '';
     final phoneNumbers = _savedPhoneNumbers(prefs);
-    final commercial = prefs.getString('commercial_register') ?? '';
-    final tax = prefs.getString('tax_number') ?? '';
-    final logoBase64 = prefs.getString('restaurant_logo_base64');
+    final commercial = prefs.safeString('commercial_register') ?? '';
+    final tax = prefs.safeString('tax_number') ?? '';
+    final logoBase64 = prefs.safeString('restaurant_logo_base64');
     final logo = logoBase64 == null
         ? null
         : pw.MemoryImage(base64Decode(logoBase64));
@@ -3332,8 +3361,8 @@ class _CashierScreenState extends State<CashierScreen> {
   }
 
   Future<void> _openAdmin() async {
-    final prefs = await SharedPreferences.getInstance();
-    final savedPin = prefs.getString('admin_pin') ?? '1234';
+    final prefs = await AppDb.getInstance();
+    final savedPin = prefs.safeString('admin_pin') ?? '1234';
     if (!mounted) return;
     final controller = TextEditingController();
     final allowed =
@@ -3393,7 +3422,7 @@ class _CashierScreenState extends State<CashierScreen> {
             onCatalogChanged: _saveCatalog,
             onAddOnsChanged: _saveAddOns,
             onCategoryImagesChanged: (images) async {
-              final prefs = await SharedPreferences.getInstance();
+              final prefs = await AppDb.getInstance();
               await prefs.setString(
                 'catalog_category_images',
                 jsonEncode(images),
@@ -3601,6 +3630,8 @@ class _CashierScreenState extends State<CashierScreen> {
                                 _orderType = type;
                                 if (type != OrderType.delivery)
                                   _addingNewAddress = false;
+                                _syncDeliveryFee();
+                                _syncServiceFee();
                               }),
                             ),
                           ),
@@ -3643,6 +3674,7 @@ class _CashierScreenState extends State<CashierScreen> {
                           _selectedArea = matchedArea;
                           _customerArea.text = lastAddr?.area ?? '';
                           _customerAddress.text = lastAddr?.name ?? '';
+                          _syncDeliveryFee();
                           _addingNewAddress = false;
                         });
                       } else {
@@ -3651,6 +3683,7 @@ class _CashierScreenState extends State<CashierScreen> {
                           _customerAddress.clear();
                           _customerArea.clear();
                           _selectedArea = null;
+                          _syncDeliveryFee();
                           _addingNewAddress = false;
                         });
                       }
@@ -3772,7 +3805,7 @@ class _CashierScreenState extends State<CashierScreen> {
                   ),
           ),
           Container(
-            padding: const EdgeInsets.fromLTRB(18, 20, 18, 18),
+            padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
             decoration: const BoxDecoration(
               color: _surfaceHigh,
               borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
@@ -3781,16 +3814,38 @@ class _CashierScreenState extends State<CashierScreen> {
               children: [
                 TextField(
                   controller: _orderNote,
-                  maxLines: 2,
+                  minLines: 1,
+                  maxLines: 3,
                   decoration: const InputDecoration(
-                    labelText: 'ملاحظات عامة على الطلب',
+                    hintText: 'ملاحظات عامة على الطلب',
+                    hintStyle: TextStyle(color: _muted),
                     prefixIcon: Icon(Icons.notes_outlined),
+                    isDense: true,
+                    fillColor: _surface,
                   ),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 10),
                 _TotalRow(label: 'المجموع الفرعي', value: _subtotal),
-                if (_service > 0) _TotalRow(label: 'خدمة 12%', value: _service),
-                if (_delivery > 0) _TotalRow(label: 'توصيل', value: _delivery),
+                if (_orderType == OrderType.dineIn) ...[
+                  const SizedBox(height: 8),
+                  _EditableFeeField(
+                    label: 'رسوم الخدمة',
+                    controller: _serviceFeeCtrl,
+                    onChanged: (value) => setState(
+                      () => _serviceOverride = double.tryParse(value) ?? 0,
+                    ),
+                  ),
+                ],
+                if (_orderType == OrderType.delivery) ...[
+                  const SizedBox(height: 8),
+                  _EditableFeeField(
+                    label: 'رسوم التوصيل',
+                    controller: _deliveryFeeCtrl,
+                    onChanged: (value) => setState(
+                      () => _deliveryOverride = double.tryParse(value) ?? 0,
+                    ),
+                  ),
+                ],
                 const Divider(height: 24),
                 Row(
                   children: [
@@ -3961,46 +4016,31 @@ class _AdminDashboardState extends State<AdminDashboard> {
 
   Future<void> _loadOrders() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await AppDb.getInstance();
       final shiftKey = widget.shiftStartedAt?.toIso8601String();
-      final decoded = (prefs.getStringList('cashier_orders') ?? [])
-          .map((value) => jsonDecode(value) as Map<String, dynamic>)
-          .toList();
+      final decoded = await prefs.getOrders();
       final orders = shiftKey == null
           ? decoded
           : decoded
                 .where((order) => order['shiftStartedAt'] == shiftKey)
                 .toList();
-      final shifts = (prefs.getStringList('cashier_shifts') ?? [])
-          .map((value) => jsonDecode(value) as Map<String, dynamic>)
-          .toList();
-      final expenses = (prefs.getStringList('restaurant_expenses') ?? [])
-          .map((value) => jsonDecode(value) as Map<String, dynamic>)
-          .toList();
-      final customersRaw = prefs.getStringList('restaurant_customers') ?? [];
-      final customers = customersRaw
-          .map(
-            (value) =>
-                Customer.fromJson(jsonDecode(value) as Map<String, dynamic>),
-          )
+      final shifts = _decodeMaps(prefs.safeStringList('cashier_shifts'));
+      final expenses = _decodeMaps(prefs.safeStringList('restaurant_expenses'));
+      final customers = (await prefs.getCustomers())
+          .map(Customer.fromJson)
           .where((customer) => customer.phone.isNotEmpty)
           .toList();
-      final areasRaw = prefs.getStringList('restaurant_areas') ?? [];
-      final areas = areasRaw
-          .map(
-            (value) => DeliveryArea.fromJson(
-              jsonDecode(value) as Map<String, dynamic>,
-            ),
-          )
+      final areas = (await prefs.getDeliveryAreas())
+          .map(DeliveryArea.fromJson)
           .where((area) => area.name.isNotEmpty)
           .toList();
-      final restaurantName = prefs.getString('restaurant_name') ?? 'RestoPOS';
-      final restaurantAddress = prefs.getString('restaurant_address') ?? '';
+      final restaurantName = prefs.safeString('restaurant_name') ?? 'RestoPOS';
+      final restaurantAddress = prefs.safeString('restaurant_address') ?? '';
       final phoneNumbers = _savedPhoneNumbers(prefs);
       final restaurantPhones = phoneNumbers.join(' / ');
-      final commercialRegister = prefs.getString('commercial_register') ?? '';
-      final taxNumber = prefs.getString('tax_number') ?? '';
-      final restaurantLogo = prefs.getString('restaurant_logo_base64');
+      final commercialRegister = prefs.safeString('commercial_register') ?? '';
+      final taxNumber = prefs.safeString('tax_number') ?? '';
+      final restaurantLogo = prefs.safeString('restaurant_logo_base64');
       if (!mounted) return;
       setState(() {
         _orders = orders;
@@ -4024,7 +4064,8 @@ class _AdminDashboardState extends State<AdminDashboard> {
         _settingsDateTime = _appNow();
         _loading = false;
       });
-    } catch (_) {
+    } catch (error, stack) {
+      debugPrint('Admin data load failed: $error $stack');
       if (!mounted) return;
       setState(() {
         _loading = false;
@@ -4510,7 +4551,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                                     Text(
                                       'إضافة',
                                       style: TextStyle(
-                                        fontSize: 9,
+                                        fontSize: 11,
                                         color: _muted,
                                       ),
                                     ),
@@ -4642,7 +4683,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                           ),
                           subtitle: Text(
                             '${_fmtPrice(s.price)} ج.م',
-                            style: const TextStyle(fontSize: 11),
+                            style: const TextStyle(fontSize: 12),
                           ),
                           trailing: IconButton(
                             icon: const Icon(
@@ -4846,7 +4887,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                                     Text(
                                       'إضافة',
                                       style: TextStyle(
-                                        fontSize: 9,
+                                        fontSize: 11,
                                         color: _muted,
                                       ),
                                     ),
@@ -4978,7 +5019,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                           ),
                           subtitle: Text(
                             '${_fmtPrice(s.price)} ج.م',
-                            style: const TextStyle(fontSize: 11),
+                            style: const TextStyle(fontSize: 12),
                           ),
                           trailing: IconButton(
                             icon: const Icon(
@@ -5122,7 +5163,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                                   Text(
                                     'صورة',
                                     style: TextStyle(
-                                      fontSize: 9,
+                                      fontSize: 11,
                                       color: _muted,
                                     ),
                                   ),
@@ -5157,12 +5198,12 @@ class _AdminDashboardState extends State<AdminDashboard> {
                               icon: const Icon(Icons.delete_outline, size: 16),
                               label: const Text(
                                 'حذف الصورة',
-                                style: TextStyle(fontSize: 11),
+                                style: TextStyle(fontSize: 12),
                               ),
                             ),
                           const Text(
                             'اضغط لاختيار صورة للصنف',
-                            style: TextStyle(fontSize: 11, color: _muted),
+                            style: TextStyle(fontSize: 12, color: _muted),
                           ),
                         ],
                       ),
@@ -5255,8 +5296,10 @@ class _AdminDashboardState extends State<AdminDashboard> {
     await widget.onCatalogChanged(_products, _categories);
     if (oldImage != newImage)
       await widget.onCategoryImagesChanged(_categoryImages);
-    final prefs = await SharedPreferences.getInstance();
-    final configs = (prefs.getStringList('printer_configs') ?? []).map((value) {
+    final prefs = await AppDb.getInstance();
+    final configs = (prefs.safeStringList('printer_configs') ?? []).map((
+      value,
+    ) {
       final config = jsonDecode(value) as Map<String, dynamic>;
       final assigned = (config['categories'] as List<dynamic>? ?? [])
           .cast<String>();
@@ -5344,6 +5387,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
   }
 
   Widget _buildProducts([VoidCallback? refresh]) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       Wrap(
         alignment: WrapAlignment.end,
@@ -5453,20 +5497,21 @@ class _AdminDashboardState extends State<AdminDashboard> {
                                     .map(
                                       (s) => Container(
                                         padding: const EdgeInsets.symmetric(
-                                          horizontal: 5,
-                                          vertical: 1,
+                                          horizontal: 8,
+                                          vertical: 3,
                                         ),
                                         decoration: BoxDecoration(
-                                          color: _primary.withValues(alpha: .1),
+                                          color: _primary.withValues(alpha: .12),
                                           borderRadius: BorderRadius.circular(
-                                            4,
+                                            6,
                                           ),
                                         ),
                                         child: Text(
-                                          '${s.name} ${_fmtPrice(s.price)}',
+                                          '${s.name} ${_fmtPrice(s.price)} ج.م',
                                           style: const TextStyle(
-                                            fontSize: 10,
+                                            fontSize: 13,
                                             color: _primary,
+                                            fontWeight: FontWeight.bold,
                                           ),
                                         ),
                                       ),
@@ -5479,6 +5524,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                                 style: const TextStyle(
                                   color: _primary,
                                   fontWeight: FontWeight.bold,
+                                  fontSize: 15,
                                 ),
                               ),
                             const SizedBox(width: 12),
@@ -5516,6 +5562,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
   );
 
   Widget _buildCategories([VoidCallback? refresh]) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       Wrap(
         alignment: WrapAlignment.end,
@@ -5623,7 +5670,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                                   const Text(
                                     'صورة',
                                     style: TextStyle(
-                                      fontSize: 8,
+                                      fontSize: 11,
                                       color: _muted,
                                     ),
                                   ),
@@ -5905,6 +5952,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
   }
 
   Widget _buildAddOns() => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       Wrap(
         alignment: WrapAlignment.end,
@@ -6353,7 +6401,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                         title: Text(name, style: const TextStyle(fontSize: 13)),
                         subtitle: Text(
                           '${_fmtPrice(price)} ج.م × $qty${size != null ? ' ($size)' : ''}',
-                          style: const TextStyle(fontSize: 11),
+                          style: const TextStyle(fontSize: 12),
                         ),
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -6441,23 +6489,8 @@ class _AdminDashboardState extends State<AdminDashboard> {
       ),
     );
     if (result == true) {
-      final prefs = await SharedPreferences.getInstance();
-      final allRaw = prefs.getStringList('cashier_orders') ?? [];
-      final allDecoded = allRaw
-          .map((v) => jsonDecode(v) as Map<String, dynamic>)
-          .toList();
-      final idx = allDecoded.indexWhere(
-        (o) =>
-            o['number'] == order['number'] &&
-            o['createdAt'] == order['createdAt'],
-      );
-      if (idx != -1) {
-        allDecoded[idx] = order;
-        await prefs.setStringList(
-          'cashier_orders',
-          allDecoded.map((o) => jsonEncode(o)).toList(),
-        );
-      }
+      final prefs = await AppDb.getInstance();
+      await prefs.saveOrder(order);
       await _loadOrders();
     }
     nameCtrl.dispose();
@@ -6547,13 +6580,19 @@ class _AdminDashboardState extends State<AdminDashboard> {
                               order['createdAt'] as String,
                             );
                             final itemSummary = items
-                                .map((i) => '${i['name']}×${i['quantity']}')
-                                .join(', ');
+                                .map((i) {
+                                  final q =
+                                      (i['quantity'] as num?)?.toDouble() ?? 1;
+                                  final qty = q == q.roundToDouble()
+                                      ? q.toInt().toString()
+                                      : q.toString();
+                                  return '${i['name']} ×$qty';
+                                })
+                                .join('، ');
                             return ListTile(
                               tileColor: _surfaceHigh,
-                              leading: CircleAvatar(
-                                backgroundColor: _primaryContainer,
-                                child: Text('#${order['number']}'),
+                              leading: _OrderNumberBadge(
+                                number: order['number'],
                               ),
                               title: Text(
                                 '${order['type']} • ${items.length} عناصر • ${DateFormat('hh:mm a', 'en').format(createdAt)}',
@@ -6567,7 +6606,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
-                                    fontSize: 11,
+                                    fontSize: 12,
                                     color: _muted,
                                   ),
                                 ),
@@ -6633,30 +6672,10 @@ class _AdminDashboardState extends State<AdminDashboard> {
                                       );
                                       if (confirm == true) {
                                         final prefs =
-                                            await SharedPreferences.getInstance();
-                                        final allRaw =
-                                            prefs.getStringList(
-                                              'cashier_orders',
-                                            ) ??
-                                            [];
-                                        final allDecoded = allRaw
-                                            .map(
-                                              (v) =>
-                                                  jsonDecode(v)
-                                                      as Map<String, dynamic>,
-                                            )
-                                            .toList();
-                                        allDecoded.removeWhere(
-                                          (o) =>
-                                              o['number'] == order['number'] &&
-                                              o['createdAt'] ==
-                                                  order['createdAt'],
-                                        );
-                                        await prefs.setStringList(
-                                          'cashier_orders',
-                                          allDecoded
-                                              .map((o) => jsonEncode(o))
-                                              .toList(),
+                                            await AppDb.getInstance();
+                                        await prefs.deleteOrder(
+                                          (order['number'] as num).toInt(),
+                                          order['createdAt'] as String,
                                         );
                                         await _loadOrders();
                                         if (mounted) setState(() {});
@@ -6724,6 +6743,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                         style: const TextStyle(
                           color: _primary,
                           fontWeight: FontWeight.bold,
+                          fontSize: 16,
                         ),
                       ),
                     );
@@ -6795,7 +6815,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
     amount.dispose();
     if (result == null) return;
     _expenses.insert(0, result);
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await AppDb.getInstance();
     await prefs.setStringList(
       'restaurant_expenses',
       _expenses.map(jsonEncode).toList(),
@@ -6806,7 +6826,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
   Future<void> _deleteExpense(int index) async {
     if (!await _confirmDelete('هل تريد حذف هذا المصروف؟')) return;
     setState(() => _expenses.removeAt(index));
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await AppDb.getInstance();
     await prefs.setStringList(
       'restaurant_expenses',
       _expenses.map(jsonEncode).toList(),
@@ -6922,7 +6942,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                       title: Text(a.name, style: const TextStyle(fontSize: 13)),
                       subtitle: Text(
                         a.area,
-                        style: const TextStyle(fontSize: 11, color: _muted),
+                        style: const TextStyle(fontSize: 12, color: _muted),
                       ),
                       trailing: IconButton(
                         icon: const Icon(Icons.close, size: 18, color: _danger),
@@ -7098,7 +7118,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                       title: Text(a.name, style: const TextStyle(fontSize: 13)),
                       subtitle: Text(
                         a.area,
-                        style: const TextStyle(fontSize: 11, color: _muted),
+                        style: const TextStyle(fontSize: 12, color: _muted),
                       ),
                       trailing: IconButton(
                         icon: const Icon(Icons.close, size: 18, color: _danger),
@@ -7171,10 +7191,9 @@ class _AdminDashboardState extends State<AdminDashboard> {
   }
 
   Future<void> _saveCustomersList() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(
-      'restaurant_customers',
-      _customers.map((c) => jsonEncode(c.toJson())).toList(),
+    final prefs = await AppDb.getInstance();
+    await prefs.replaceAllCustomers(
+      _customers.map((c) => c.toJson()).toList(),
     );
   }
 
@@ -7441,10 +7460,9 @@ class _AdminDashboardState extends State<AdminDashboard> {
   }
 
   Future<void> _saveAreasList() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(
-      'restaurant_areas',
-      _areas.map((a) => jsonEncode(a.toJson())).toList(),
+    final prefs = await AppDb.getInstance();
+    await prefs.replaceAllDeliveryAreas(
+      _areas.map((a) => a.toJson()).toList(),
     );
   }
 
@@ -7757,7 +7775,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
     first.dispose();
     second.dispose();
     if (result == null) return;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await AppDb.getInstance();
     await prefs.setString('admin_pin', result);
     if (mounted)
       ScaffoldMessenger.of(
@@ -7816,7 +7834,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                                   SizedBox(height: 4),
                                   Text(
                                     'اختيار اللوجو',
-                                    style: TextStyle(fontSize: 11),
+                                    style: TextStyle(fontSize: 12),
                                   ),
                                 ],
                               )
@@ -7927,7 +7945,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
         ) ??
         false;
     if (saved) {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await AppDb.getInstance();
       _programClockOffset = selectedDateTime.difference(DateTime.now());
       await prefs.setString(
         'restaurant_name',
@@ -7992,7 +8010,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
   }
 
   Future<void> _saveInlineRestaurantSettings() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await AppDb.getInstance();
     _programClockOffset = _settingsDateTime.difference(DateTime.now());
     await prefs.setString(
       'restaurant_name',
@@ -8035,40 +8053,14 @@ class _AdminDashboardState extends State<AdminDashboard> {
     });
   }
 
-  Map<String, dynamic> _preferencesSnapshot(SharedPreferences prefs) => {
-    for (final key in prefs.getKeys()) key: prefs.get(key),
-  };
-
-  Future<void> _writePreferences(
-    SharedPreferences prefs,
-    Map<String, dynamic> data,
-  ) async {
-    for (final entry in data.entries) {
-      final value = entry.value;
-      if (value is String) {
-        await prefs.setString(entry.key, value);
-      } else if (value is bool) {
-        await prefs.setBool(entry.key, value);
-      } else if (value is int) {
-        await prefs.setInt(entry.key, value);
-      } else if (value is double) {
-        await prefs.setDouble(entry.key, value);
-      } else if (value is List && value.every((item) => item is String)) {
-        await prefs.setStringList(entry.key, value.cast<String>());
-      } else {
-        throw FormatException('نوع بيانات غير مدعوم في المفتاح ${entry.key}');
-      }
-    }
-  }
-
   Future<void> _exportFullBackup() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await AppDb.getInstance();
       final payload = {
         'format': 'RestoPOS_FULL_BACKUP',
         'schemaVersion': 1,
         'exportedAt': _appNow().toIso8601String(),
-        'data': _preferencesSnapshot(prefs),
+        'data': await prefs.exportSnapshot(),
       };
       final bytes = utf8.encode(
         const JsonEncoder.withIndent('  ').convert(payload),
@@ -8142,14 +8134,12 @@ class _AdminDashboardState extends State<AdminDashboard> {
           ) ??
           false;
       if (!confirmed) return;
-      final prefs = await SharedPreferences.getInstance();
-      final rollback = _preferencesSnapshot(prefs);
+      final prefs = await AppDb.getInstance();
+      final rollback = await prefs.exportSnapshot();
       try {
-        await prefs.clear();
-        await _writePreferences(prefs, data);
+        await prefs.importSnapshot(data);
       } catch (_) {
-        await prefs.clear();
-        await _writePreferences(prefs, rollback);
+        await prefs.importSnapshot(rollback);
         rethrow;
       }
       await widget.onSystemDataChanged();
@@ -8205,7 +8195,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
         false;
     controller.dispose();
     if (!confirmed) return;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await AppDb.getInstance();
     await prefs.clear();
     await widget.onSystemDataChanged();
     if (!mounted) return;
@@ -8264,7 +8254,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                                   ),
                                   Text(
                                     'اللوجو',
-                                    style: TextStyle(fontSize: 11),
+                                    style: TextStyle(fontSize: 12),
                                   ),
                                 ],
                               )
@@ -8484,21 +8474,40 @@ class _AdminDashboardState extends State<AdminDashboard> {
     ),
   );
 
+  Widget _titledSection(String title, String subtitle, Widget body) => Padding(
+    padding: const EdgeInsets.all(24),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          title,
+          style: const TextStyle(fontSize: 26, fontWeight: FontWeight.bold),
+        ),
+        Text(subtitle, style: const TextStyle(color: _muted)),
+        const SizedBox(height: 12),
+        Expanded(child: body),
+      ],
+    ),
+  );
+
   Widget _buildSection() => switch (_section) {
     _RestaurantAdminSection.dashboard => _buildDashboardPage(context),
     _RestaurantAdminSection.orders => _buildOrdersPage(),
     _RestaurantAdminSection.shifts => _buildShiftsPage(),
-    _RestaurantAdminSection.products => Padding(
-      padding: const EdgeInsets.all(24),
-      child: _buildProducts(),
+    _RestaurantAdminSection.products => _titledSection(
+      'المنتجات',
+      'إدارة منتجات المنيو وأسعارها وأحجامها',
+      _buildProducts(),
     ),
-    _RestaurantAdminSection.categories => Padding(
-      padding: const EdgeInsets.all(24),
-      child: _buildCategories(),
+    _RestaurantAdminSection.categories => _titledSection(
+      'الأصناف',
+      'تنظيم المنيو في أصناف مع صورة لكل صنف',
+      _buildCategories(),
     ),
-    _RestaurantAdminSection.addOns => Padding(
-      padding: const EdgeInsets.all(24),
-      child: _buildAddOns(),
+    _RestaurantAdminSection.addOns => _titledSection(
+      'الإضافات',
+      'الإضافات المتاحة على أي منتج وأسعارها',
+      _buildAddOns(),
     ),
     _RestaurantAdminSection.customers => _buildCustomersPage(),
     _RestaurantAdminSection.areas => _buildAreasPage(),
@@ -8563,16 +8572,26 @@ class _AdminDashboardState extends State<AdminDashboard> {
                     ),
                     child: Material(
                       color: section == _section
-                          ? _primary.withValues(alpha: .13)
+                          ? _surfaceHighest
                           : Colors.transparent,
                       borderRadius: BorderRadius.circular(12),
+                      clipBehavior: Clip.antiAlias,
                       child: InkWell(
                         onTap: () => setState(() => _section = section),
-                        borderRadius: BorderRadius.circular(12),
-                        child: Padding(
+                        child: Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 14,
                             vertical: 13,
+                          ),
+                          decoration: BoxDecoration(
+                            border: BorderDirectional(
+                              start: BorderSide(
+                                color: section == _section
+                                    ? _primary
+                                    : Colors.transparent,
+                                width: 3,
+                              ),
+                            ),
                           ),
                           child: Row(
                             children: [
@@ -8787,10 +8806,9 @@ class _Header extends StatelessWidget {
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
               Text(
-                'مدة الشيفت $shiftDuration',
-                style: const TextStyle(color: _primary, fontSize: 10),
+                'الكاشير • مدة الشيفت $shiftDuration',
+                style: const TextStyle(color: _primary, fontSize: 12),
               ),
-              Text('الكاشير', style: TextStyle(color: _primary, fontSize: 11)),
             ],
           ),
           const SizedBox(width: 28),
@@ -8912,7 +8930,7 @@ class _ProductPickerDialogState extends State<_ProductPickerDialog> {
                       p.hasSizes
                           ? 'من ${_fmtPrice(p.sizes.map((s) => s.price).reduce((a, b) => a < b ? a : b))} ج.م'
                           : '${_fmtPrice(p.price)} ج.م',
-                      style: const TextStyle(fontSize: 11, color: _muted),
+                      style: const TextStyle(fontSize: 12, color: _muted),
                     ),
                     onTap: () => setState(() {
                       _selected = p;
@@ -9046,9 +9064,11 @@ class _ProductCardState extends State<_ProductCard> {
                         gradient: LinearGradient(
                           begin: Alignment.topCenter,
                           end: Alignment.bottomCenter,
+                          stops: const [0, .35, 1],
                           colors: [
-                            Colors.black.withValues(alpha: .1),
-                            Colors.black.withValues(alpha: .75),
+                            Colors.black.withValues(alpha: .05),
+                            Colors.black.withValues(alpha: .45),
+                            Colors.black.withValues(alpha: .88),
                           ],
                         ),
                       ),
@@ -9079,24 +9099,31 @@ class _ProductCardState extends State<_ProductCard> {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  color: Colors.white.withValues(alpha: .7),
+                                  color: Colors.white.withValues(alpha: .85),
                                   fontSize: 13,
                                 ),
                               ),
                             const SizedBox(height: 6),
                             Row(
                               children: [
-                                Text(
-                                  widget.product.hasSizes
-                                      ? 'من ${_fmtPrice(widget.product.sizes.map((s) => s.price).reduce((a, b) => a < b ? a : b))} ج.م'
-                                      : '${_fmtPrice(widget.product.price)} ج.م${widget.product.soldByWeight ? ' / كجم' : ''}',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 20,
+                                Expanded(
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: Text(
+                                      widget.product.hasSizes
+                                          ? 'من ${_fmtPrice(widget.product.sizes.map((s) => s.price).reduce((a, b) => a < b ? a : b))} ج.م'
+                                          : '${_fmtPrice(widget.product.price)} ج.م${widget.product.soldByWeight ? ' / كجم' : ''}',
+                                      maxLines: 1,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 20,
+                                      ),
+                                    ),
                                   ),
                                 ),
-                                const Spacer(),
+                                const SizedBox(width: 6),
                                 Container(
                                   padding: const EdgeInsets.all(4),
                                   decoration: BoxDecoration(
@@ -9164,17 +9191,24 @@ class _ProductCardState extends State<_ProductCard> {
                             const Spacer(),
                             Row(
                               children: [
-                                Text(
-                                  widget.product.hasSizes
-                                      ? 'من ${_fmtPrice(widget.product.sizes.map((s) => s.price).reduce((a, b) => a < b ? a : b))} ج.م'
-                                      : '${_fmtPrice(widget.product.price)} ج.م${widget.product.soldByWeight ? ' / كجم' : ''}',
-                                  style: const TextStyle(
-                                    color: _primary,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 20,
+                                Expanded(
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: Text(
+                                      widget.product.hasSizes
+                                          ? 'من ${_fmtPrice(widget.product.sizes.map((s) => s.price).reduce((a, b) => a < b ? a : b))} ج.م'
+                                          : '${_fmtPrice(widget.product.price)} ج.م${widget.product.soldByWeight ? ' / كجم' : ''}',
+                                      maxLines: 1,
+                                      style: const TextStyle(
+                                        color: _primary,
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 20,
+                                      ),
+                                    ),
                                   ),
                                 ),
-                                const Spacer(),
+                                const SizedBox(width: 6),
                                 Container(
                                   padding: const EdgeInsets.all(4),
                                   decoration: BoxDecoration(
@@ -9295,7 +9329,7 @@ class _CartCard extends StatelessWidget {
                       child: Text(
                         line.selectedSize!,
                         style: const TextStyle(
-                          fontSize: 10,
+                          fontSize: 12,
                           color: _primary,
                           fontWeight: FontWeight.bold,
                         ),
@@ -9361,12 +9395,16 @@ class _CartCard extends StatelessWidget {
                     ),
                     padding: EdgeInsets.zero,
                   ),
-                  SizedBox(
-                    width: 32,
-                    child: Text(
-                      line.quantityLabel,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minWidth: 32),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: Text(
+                        line.quantityLabel,
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
                     ),
                   ),
                   IconButton(
@@ -9428,6 +9466,30 @@ class _EmptyCart extends StatelessWidget {
   );
 }
 
+class _OrderNumberBadge extends StatelessWidget {
+  const _OrderNumberBadge({required this.number});
+  final Object? number;
+  @override
+  Widget build(BuildContext context) => Container(
+    constraints: const BoxConstraints(minWidth: 56),
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+    decoration: BoxDecoration(
+      color: _primaryContainer,
+      borderRadius: BorderRadius.circular(10),
+    ),
+    child: Text(
+      '#$number',
+      textAlign: TextAlign.center,
+      maxLines: 1,
+      style: const TextStyle(
+        color: Color(0xFF1A1F26),
+        fontWeight: FontWeight.bold,
+        fontSize: 13,
+      ),
+    ),
+  );
+}
+
 class _TotalRow extends StatelessWidget {
   const _TotalRow({required this.label, required this.value});
   final String label;
@@ -9442,6 +9504,61 @@ class _TotalRow extends StatelessWidget {
         Text(
           '${value.toStringAsFixed(2)} ج.م',
           style: const TextStyle(fontWeight: FontWeight.bold),
+        ),
+      ],
+    ),
+  );
+}
+
+class _EditableFeeField extends StatelessWidget {
+  const _EditableFeeField({
+    required this.label,
+    required this.controller,
+    required this.onChanged,
+  });
+  final String label;
+  final TextEditingController controller;
+  final ValueChanged<String> onChanged;
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 3),
+    child: Row(
+      children: [
+        Expanded(
+          child: Text(label, style: const TextStyle(color: _muted)),
+        ),
+        SizedBox(
+          width: 120,
+          child: TextField(
+            controller: controller,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontWeight: FontWeight.bold),
+            decoration: InputDecoration(
+              isDense: true,
+              fillColor: _surface,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 8,
+              ),
+              hintText: '0.00',
+              hintStyle: const TextStyle(color: _muted),
+              suffixIcon: const Padding(
+                padding: EdgeInsetsDirectional.only(end: 10),
+                child: Text('ج.م', style: TextStyle(color: _muted)),
+              ),
+              suffixIconConstraints: const BoxConstraints(),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: const BorderSide(color: _outline),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: const BorderSide(color: _primary, width: 1.5),
+              ),
+            ),
+            onChanged: onChanged,
+          ),
         ),
       ],
     ),
