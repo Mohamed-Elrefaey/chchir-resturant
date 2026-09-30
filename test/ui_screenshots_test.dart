@@ -122,8 +122,11 @@ Future<void> _shot(WidgetTester tester, GlobalKey key, String name) async {
 
 void main() {
   testWidgets('render all pages', (tester) async {
+    final errors = <String>[];
+    final original = FlutterError.onError;
+    FlutterError.onError = (d) => errors.add(d.exceptionAsString().split('\n').first);
     await initializeDateFormatting('en');
-    await _loadFonts();
+    await tester.runAsync(_loadFonts);
     SharedPreferences.setMockInitialValues({});
     final tmp = Directory.systemTemp.createTempSync('resto_shots');
     final db = (await tester.runAsync(() async {
@@ -152,7 +155,7 @@ void main() {
 
     await tester.pumpWidget(wrap(const CashierScreen()));
     await _shot(tester, key, '00_cashier_empty');
-    for (final name in ['برجر كلاسيك', 'بيبسي']) {
+    for (final name in ['برجر كلاسيك', 'بيبسي', 'تشيكن رانش']) {
       final f = find.text(name);
       if (f.evaluate().isNotEmpty) {
         await tester.tap(f.first);
@@ -160,6 +163,20 @@ void main() {
       }
     }
     await _shot(tester, key, '01_cashier_cart_takeaway');
+    // Sold-by-weight and sized products open their own dialogs.
+    for (final (name, file) in [('كفتة مشوية', '01b_weight_dialog'), ('بيتزا مارجريتا', '01c_size_dialog')]) {
+      await tester.tap(find.text(name).first);
+      await tester.pump();
+      await _shot(tester, key, file);
+      // Pick 'كيلو إلا ربع' (0.75 kg → shows as a decimal quantity) / 'كبير'.
+      await tester.tap(find.textContaining(name == 'كفتة مشوية' ? 'كيلو إلا ربع' : 'كبير').first);
+      await tester.pump();
+    }
+    await _shot(tester, key, '01d_cashier_cart_full');
+    // Scroll the cart to its last lines (weight + sized items).
+    await tester.drag(find.text('تشيكن رانش').last, const Offset(0, -400));
+    await tester.pump();
+    await _shot(tester, key, '01e_cashier_cart_scrolled');
     for (final (label, file) in [('صالة', '02_cashier_dinein'), ('توصيل', '03_cashier_delivery')]) {
       final f = find.text(label);
       if (f.evaluate().isNotEmpty) {
@@ -167,6 +184,22 @@ void main() {
         await tester.pump();
       }
       await _shot(tester, key, file);
+      if (label == 'صالة') {
+        final service = find.descendant(
+            of: find.ancestor(of: find.text('رسوم الخدمة'), matching: find.byType(Row)).first,
+            matching: find.byType(TextField));
+        if (service.evaluate().isNotEmpty) {
+          await tester.enterText(service.first, '12.5');
+          await tester.pump();
+          await _shot(tester, key, '02b_cashier_dinein_service');
+        }
+      }
+    }
+    final area = find.text('المعادي');
+    if (area.evaluate().isNotEmpty) {
+      await tester.tap(area.first);
+      await tester.pump();
+      await _shot(tester, key, '03b_cashier_delivery_area');
     }
 
     await tester.pumpWidget(wrap(AdminDashboard(
@@ -192,5 +225,8 @@ void main() {
       await _shot(tester, key, 'admin_${i.toString().padLeft(2, '0')}');
     }
     await tester.pumpWidget(const SizedBox());
+    FlutterError.onError = original;
+    File(p.join(_outDir!, '_errors.txt')).writeAsStringSync(errors.join('\n'));
+    expect(errors, isEmpty, reason: errors.join('\n'));
   }, skip: _outDir == null);
 }

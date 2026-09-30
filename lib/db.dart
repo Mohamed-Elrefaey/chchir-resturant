@@ -43,12 +43,18 @@ class AppDb {
     final db = await factory.openDatabase(
       path,
       options: OpenDatabaseOptions(
-        version: 2,
+        version: 3,
         onCreate: (db, version) async {
           await _createSchema(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) await _createRelationalSchema(db);
+          // v2 -> v3: dine-in service charge. A v1 upgrade already got it from
+          // _createRelationalSchema above.
+          if (oldVersion == 2) {
+            await db.execute(
+                'ALTER TABLE orders ADD COLUMN service_fee REAL NOT NULL DEFAULT 0');
+          }
         },
         onConfigure: (db) async {
           await db.execute('PRAGMA foreign_keys = ON');
@@ -82,6 +88,7 @@ class AppDb {
         type TEXT NOT NULL,
         total REAL NOT NULL DEFAULT 0,
         delivery_fee REAL NOT NULL DEFAULT 0,
+        service_fee REAL NOT NULL DEFAULT 0,
         delivery_area TEXT NOT NULL DEFAULT '',
         cashier TEXT NOT NULL DEFAULT '',
         shift_started_at TEXT,
@@ -237,6 +244,7 @@ class AppDb {
     'type',
     'total',
     'deliveryFee',
+    'serviceFee',
     'deliveryArea',
     'cashier',
     'shiftStartedAt',
@@ -265,6 +273,7 @@ class AppDb {
         'type': (map['type'] as String?) ?? '',
         'total': (map['total'] as num?)?.toDouble() ?? 0,
         'delivery_fee': (map['deliveryFee'] as num?)?.toDouble() ?? 0,
+        'service_fee': (map['serviceFee'] as num?)?.toDouble() ?? 0,
         'delivery_area': (map['deliveryArea'] as String?) ?? '',
         'cashier': (map['cashier'] as String?) ?? '',
         'shift_started_at': map['shiftStartedAt'] as String?,
@@ -395,6 +404,7 @@ class AppDb {
       'type': row['type'],
       'total': row['total'],
       'deliveryFee': row['delivery_fee'],
+      'serviceFee': row['service_fee'],
       'deliveryArea': row['delivery_area'],
       'cashier': row['cashier'],
       'shiftStartedAt': row['shift_started_at'],

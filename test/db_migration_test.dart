@@ -296,4 +296,45 @@ void main() {
       await reopened.close();
     }
   });
+
+  test('upgrades a v2 database: orders gain service_fee (default 0), data intact',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    await (await AppDb.openAt(dbPath)).close();
+    // Turn the fresh v3 file into a genuine v2 one.
+    final raw = await databaseFactoryFfi.openDatabase(dbPath);
+    await raw.execute('ALTER TABLE orders DROP COLUMN service_fee');
+    await raw.insert('orders', {
+      'number': 5003,
+      'created_at': '2026-09-29T12:00:00.000',
+      'type': 'صالة',
+      'total': 150.0,
+      'delivery_fee': 0.0,
+    });
+    await raw.setVersion(2);
+    await raw.close();
+
+    final db = await AppDb.openAt(dbPath);
+    try {
+      final old = (await db.getOrders()).single;
+      expect(old['number'], 5003);
+      expect(old['total'], 150.0);
+      expect(old['serviceFee'], 0.0, reason: 'existing rows default to 0');
+
+      await db.saveOrder({
+        ..._order(5004, '2026-09-29T13:00:00.000', total: 175),
+        'type': 'صالة',
+        'deliveryFee': 0.0,
+        'serviceFee': 25.0,
+      });
+      final saved = (await db.getOrders()).firstWhere((o) => o['number'] == 5004);
+      expect(saved['serviceFee'], 25.0, reason: 'the typed service charge is stored');
+      expect(saved.containsKey('extra_json'), isFalse);
+    } finally {
+      await db.close();
+    }
+    final check = await databaseFactoryFfi.openDatabase(dbPath);
+    expect(await check.getVersion(), 3);
+    await check.close();
+  });
 }

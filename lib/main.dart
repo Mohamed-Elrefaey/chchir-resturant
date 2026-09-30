@@ -95,6 +95,10 @@ ThemeData buildAppTheme() {
     outline: _outline,
     outlineVariant: _outline,
     onSurfaceVariant: _muted,
+    // Tonal buttons/chips use secondaryContainer, which fromSeed also derives
+    // brown from the orange seed.
+    secondaryContainer: _surfaceHighest,
+    onSecondaryContainer: const Color(0xFFE2E8F0),
   );
   return ThemeData(
     useMaterial3: true,
@@ -118,6 +122,12 @@ ThemeData buildAppTheme() {
         fontFamily: 'Cairo',
         fontSize: 15,
         color: scheme.onSurface,
+      ),
+    ),
+    // M3's disabled label (onSurface @ 0.38) measured 2.8:1 on dialogs.
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.6),
       ),
     ),
     dialogTheme: DialogThemeData(
@@ -997,6 +1007,34 @@ class _CashierScreenState extends State<CashierScreen> {
     if (note != null) setState(() => line.note = note);
   }
 
+  /// Picking an area resyncs the delivery fee from that area's default.
+  Widget _buildAreaDropdown() => DropdownButtonFormField<String>(
+    value: _selectedArea?.name.isNotEmpty == true ? _selectedArea!.name : null,
+    decoration: const InputDecoration(
+      labelText: 'المنطقة',
+      prefixIcon: Icon(Icons.location_on_outlined),
+      isDense: true,
+      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+    ),
+    items: _areas
+        .map(
+          (area) => DropdownMenuItem(
+            value: area.name,
+            child: Text('${area.name} (${_fmtPrice(area.fee)} ج.م)'),
+          ),
+        )
+        .toList(),
+    onChanged: (value) {
+      if (value == null) return;
+      final area = _areas.firstWhere((a) => a.name == value);
+      setState(() {
+        _selectedArea = area;
+        _customerArea.text = area.name;
+        _syncDeliveryFee();
+      });
+    },
+  );
+
   Widget _buildDeliveryAddressSection() {
     final phone = _normalizePhone(_customerPhone.text);
     final matches = _customers.where((c) => _normalizePhone(c.phone) == phone);
@@ -1062,44 +1100,21 @@ class _CashierScreenState extends State<CashierScreen> {
               ),
             ),
           ),
+        // New customers pick an area too, so the delivery fee can auto-fill.
+        if (!_addingNewAddress && customer == null && _areas.isNotEmpty) ...[
+          _buildAreaDropdown(),
+          const SizedBox(height: 8),
+        ],
         if (_addingNewAddress) ...[
-          DropdownButtonFormField<String>(
-            value: _selectedArea?.name.isNotEmpty == true
-                ? _selectedArea!.name
-                : null,
-            decoration: const InputDecoration(
-              labelText: 'المنطقة',
-              prefixIcon: Icon(Icons.location_on_outlined),
-              isDense: true,
-              contentPadding: EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: 12,
-              ),
-            ),
-            items: _areas
-                .map(
-                  (area) => DropdownMenuItem(
-                    value: area.name,
-                    child: Text('${area.name} (${_fmtPrice(area.fee)} ج.م)'),
-                  ),
-                )
-                .toList(),
-            onChanged: (value) {
-              if (value == null) return;
-              final area = _areas.firstWhere((a) => a.name == value);
-              setState(() {
-                _selectedArea = area;
-                _customerArea.text = area.name;
-                _syncDeliveryFee();
-              });
-            },
-          ),
+          _buildAreaDropdown(),
           const SizedBox(height: 8),
           Row(
             children: [
               Expanded(
                 child: TextField(
                   controller: _customerAddress,
+                  minLines: 1,
+                  maxLines: 3,
                   decoration: const InputDecoration(
                     labelText: 'العنوان الجديد',
                     prefixIcon: Icon(Icons.edit_outlined),
@@ -1165,6 +1180,8 @@ class _CashierScreenState extends State<CashierScreen> {
         if (!_addingNewAddress && (customer == null || allAddresses.isEmpty))
           TextField(
             controller: _customerAddress,
+            minLines: 1,
+            maxLines: 3,
             decoration: const InputDecoration(
               labelText: 'العنوان',
               prefixIcon: Icon(Icons.edit_outlined),
@@ -1211,6 +1228,7 @@ class _CashierScreenState extends State<CashierScreen> {
         'type': _orderType.label,
         'total': _total,
         'deliveryFee': _delivery,
+        'serviceFee': _service,
         'deliveryArea': _selectedArea?.name ?? '',
         'cashier': _cashierName.text.trim(),
         'shiftStartedAt': _shiftStartedAt?.toIso8601String(),
@@ -1268,7 +1286,9 @@ class _CashierScreenState extends State<CashierScreen> {
       final savedCustomerName = _customerName.text.trim();
       final savedCustomerAddress = _customerAddress.text.trim();
       final savedCustomerArea = _customerArea.text.trim();
-      final savedAreaFee = _selectedArea?.fee ?? 0;
+      // The fees actually charged (cashier edits included), not the area default.
+      final savedDeliveryFee = _delivery;
+      final savedServiceFee = _service;
       final savedOrderNote = _orderNote.text.trim();
       setState(() {
         _orderNumber++;
@@ -1304,7 +1324,8 @@ class _CashierScreenState extends State<CashierScreen> {
         customerName: savedCustomerName,
         customerAddress: savedCustomerAddress,
         customerArea: savedCustomerArea,
-        areaFee: savedAreaFee,
+        deliveryFee: savedDeliveryFee,
+        serviceFee: savedServiceFee,
       );
       _orderNote.clear();
     } catch (error) {
@@ -1578,7 +1599,8 @@ class _CashierScreenState extends State<CashierScreen> {
     String customerName = '',
     String customerAddress = '',
     String customerArea = '',
-    double areaFee = 0,
+    double deliveryFee = 0,
+    double serviceFee = 0,
   }) async {
     try {
       await _printReceipt(
@@ -1590,7 +1612,8 @@ class _CashierScreenState extends State<CashierScreen> {
         customerName: customerName,
         customerAddress: customerAddress,
         customerArea: customerArea,
-        areaFee: areaFee,
+        deliveryFee: deliveryFee,
+        serviceFee: serviceFee,
       );
     } catch (_) {}
     if (!mounted) return;
@@ -1796,7 +1819,8 @@ class _CashierScreenState extends State<CashierScreen> {
     String customerName = '',
     String customerAddress = '',
     String customerArea = '',
-    double areaFee = 0,
+    double deliveryFee = 0,
+    double serviceFee = 0,
   }) async {
     final prefs = await AppDb.getInstance();
     final restaurantName = prefs.safeString('restaurant_name') ?? 'RestoPOS';
@@ -1813,7 +1837,6 @@ class _CashierScreenState extends State<CashierScreen> {
     );
     final isDelivery = type == OrderType.delivery;
     final subtotal = lines.fold(0.0, (sum, line) => sum + line.total);
-    final deliveryFee = isDelivery ? areaFee : 0.0;
     final document = pw.Document();
     document.addPage(
       pw.Page(
@@ -1916,6 +1939,8 @@ class _CashierScreenState extends State<CashierScreen> {
               _rxTotal('مجموع المنتجات', '${_fmtPrice(subtotal)} ج.م'),
               if (isDelivery && deliveryFee > 0)
                 _rxTotal('سعر التوصيل', '${_fmtPrice(deliveryFee)} ج.م'),
+              if (type == OrderType.dineIn && serviceFee > 0)
+                _rxTotal('الخدمة', '${_fmtPrice(serviceFee)} ج.م'),
               pw.SizedBox(height: 2),
               _rxTotal(
                 'الإجمالي النهائي',
@@ -2188,7 +2213,7 @@ class _CashierScreenState extends State<CashierScreen> {
                   (sum, i) =>
                       sum +
                       ((i['price'] as num?)?.toDouble() ?? 0) *
-                          ((i['quantity'] as num?)?.toInt() ?? 1),
+                          ((i['quantity'] as num?)?.toDouble() ?? 1),
                 );
                 order['type'] = type;
                 order['customerName'] = nameCtrl.text.trim();
@@ -2198,7 +2223,12 @@ class _CashierScreenState extends State<CashierScreen> {
                 order['note'] = noteCtrl.text.trim();
                 order['deliveryFee'] = deliveryFee;
                 order['items'] = items;
-                order['total'] = subtotal + deliveryFee;
+                // Keep the saved dine-in service charge; other types have none.
+                final serviceFee = type == OrderType.dineIn.label
+                    ? ((order['serviceFee'] as num?)?.toDouble() ?? 0)
+                    : 0.0;
+                order['serviceFee'] = serviceFee;
+                order['total'] = subtotal + serviceFee + deliveryFee;
                 Navigator.pop(context, true);
               },
               icon: const Icon(Icons.save),
@@ -3641,7 +3671,11 @@ class _CashierScreenState extends State<CashierScreen> {
                 ),
                 if (_orderType == OrderType.delivery) ...[
                   const SizedBox(height: 12),
-                  TextField(
+                  // Phone + name share a row so the cart list keeps its room.
+                  Row(
+                    children: [
+                  Expanded(
+                    child: TextField(
                     controller: _customerPhone,
                     keyboardType: TextInputType.phone,
                     decoration: const InputDecoration(
@@ -3689,8 +3723,10 @@ class _CashierScreenState extends State<CashierScreen> {
                       }
                     },
                   ),
-                  const SizedBox(height: 8),
-                  TextField(
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
                     controller: _customerName,
                     decoration: const InputDecoration(
                       labelText: 'اسم العميل',
@@ -3701,6 +3737,9 @@ class _CashierScreenState extends State<CashierScreen> {
                         vertical: 12,
                       ),
                     ),
+                  ),
+                  ),
+                    ],
                   ),
                   const SizedBox(height: 8),
                   _buildDeliveryAddressSection(),
@@ -6468,7 +6507,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
                   (sum, i) =>
                       sum +
                       ((i['price'] as num?)?.toDouble() ?? 0) *
-                          ((i['quantity'] as num?)?.toInt() ?? 1),
+                          ((i['quantity'] as num?)?.toDouble() ?? 1),
                 );
                 order['type'] = type;
                 order['customerName'] = nameCtrl.text.trim();
@@ -6478,7 +6517,12 @@ class _AdminDashboardState extends State<AdminDashboard> {
                 order['note'] = noteCtrl.text.trim();
                 order['deliveryFee'] = deliveryFee;
                 order['items'] = items;
-                order['total'] = subtotal + deliveryFee;
+                // Keep the saved dine-in service charge; other types have none.
+                final serviceFee = type == OrderType.dineIn.label
+                    ? ((order['serviceFee'] as num?)?.toDouble() ?? 0)
+                    : 0.0;
+                order['serviceFee'] = serviceFee;
+                order['total'] = subtotal + serviceFee + deliveryFee;
                 Navigator.pop(ctx, true);
               },
               icon: const Icon(Icons.save),
@@ -9294,7 +9338,7 @@ class _CartCard extends StatelessWidget {
   final VoidCallback onNote;
   @override
   Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.all(14),
+    padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
     decoration: BoxDecoration(
       color: _surfaceHighest,
       border: Border.all(color: _outline),
@@ -9330,7 +9374,8 @@ class _CartCard extends StatelessWidget {
                         line.selectedSize!,
                         style: const TextStyle(
                           fontSize: 12,
-                          color: _primary,
+                          // Orange on the orange tint measured 4.1:1.
+                          color: _primaryContainer,
                           fontWeight: FontWeight.bold,
                         ),
                       ),
@@ -9348,7 +9393,7 @@ class _CartCard extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 6),
         if (line.addOns.isNotEmpty)
           Align(
             alignment: Alignment.centerRight,
@@ -9423,11 +9468,13 @@ class _CartCard extends StatelessWidget {
             IconButton(
               onPressed: onAddOns,
               tooltip: 'إضافات المنتج',
+              visualDensity: VisualDensity.compact,
               icon: const Icon(Icons.add_circle_outline, color: _primary),
             ),
             IconButton(
               onPressed: onNote,
               tooltip: 'ملاحظة على المنتج',
+              visualDensity: VisualDensity.compact,
               icon: const Icon(
                 Icons.edit_note_outlined,
                 color: _primaryContainer,
