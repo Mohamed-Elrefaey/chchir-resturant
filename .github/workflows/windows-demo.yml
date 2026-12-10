@@ -1,10 +1,17 @@
 name: Windows demo build
+
 on:
   workflow_dispatch:
   push:
     branches: [main]
+
 permissions:
   contents: read
+
+concurrency:
+  group: windows-demo-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows-demo:
     name: Build Windows demo
@@ -12,20 +19,33 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Make unzip available
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            choco install unzip -y --no-progress
+          fi
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: '3.50.2'
           cache: true
+
       - name: Enable Windows desktop
         run: flutter config --enable-windows-desktop
+
       - name: Get packages
         run: flutter pub get
+
       - name: Build release (demo mode)
         run: flutter build windows --release --dart-define=DEMO_MODE=true
+
       - name: Zip the release folder
         run: Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath RestoPOS-windows-demo.zip
+
       - name: Upload demo artifact
         uses: actions/upload-artifact@v7
         with:
