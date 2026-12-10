@@ -1,0 +1,34 @@
+name: Windows demo build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  windows-demo:
+    name: Build Windows demo
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.2'
+          cache: true
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+      - name: Get packages
+        run: flutter pub get
+      - name: Build release (demo mode)
+        run: flutter build windows --release --dart-define=DEMO_MODE=true
+      - name: Zip the release folder
+        run: Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath RestoPOS-windows-demo.zip
+      - name: Upload demo artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: RestoPOS-windows-demo
+          path: RestoPOS-windows-demo.zip
+          if-no-files-found: error
