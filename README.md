@@ -1,5 +1,7 @@
 # RestoPOS
 
+[Download the Windows demo](https://github.com/Mohamed-Elrefaey/chchir-resturant/releases/download/v1.0-demo/RestoPOS-windows-demo.zip). It is a debug-signed sideload build with no printer support, and it needs no GitHub account.
+
 Small cashier app for a local restaurant, rebuilt from scratch with a dark Arabic RTL interface for Windows. The whole app lives in one Dart file, which keeps it easy to read and to hand over.
 
 ![brand](assets/branding/resto.png)
