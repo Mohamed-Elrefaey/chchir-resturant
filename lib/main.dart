@@ -27,6 +27,9 @@ const _primaryContainer = Color(0xFFFFB27F);
 const _muted = Color(0xFF94A3B8);
 const _danger = Color(0xFFFFAAA6);
 
+/// True when the app is built with --dart-define=DEMO_MODE=true.
+const bool _demoMode = bool.fromEnvironment('DEMO_MODE');
+
 Duration _programClockOffset = Duration.zero;
 DateTime _appNow() => DateTime.now().add(_programClockOffset);
 
@@ -1346,6 +1349,7 @@ class _CashierScreenState extends State<CashierScreen> {
     String customerAddress = '',
     String orderNote = '',
   }) async {
+    if (_demoMode) return;
     final kitchenPrinters = _printerConfigs
         .where((config) => _kitchenMode(config) != 'none')
         .toList();
@@ -1822,6 +1826,7 @@ class _CashierScreenState extends State<CashierScreen> {
     double deliveryFee = 0,
     double serviceFee = 0,
   }) async {
+    if (_demoMode) return;
     final prefs = await AppDb.getInstance();
     final restaurantName = prefs.safeString('restaurant_name') ?? 'RestoPOS';
     final phoneNumbers = _savedPhoneNumbers(prefs);
@@ -3045,6 +3050,7 @@ class _CashierScreenState extends State<CashierScreen> {
     List<Map<String, dynamic>> orders,
     double sales,
   ) async {
+    if (_demoMode) return;
     final printers = _printerConfigs.where(_printsInvoices).toList();
     if (printers.isEmpty) return;
     final regular = pw.Font.ttf(
@@ -8834,6 +8840,24 @@ class _Header extends StatelessWidget {
               letterSpacing: 1,
             ),
           ),
+          if (_demoMode) ...[
+            const SizedBox(width: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: _primary,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: const Text(
+                'نسخة تجريبية',
+                style: TextStyle(
+                  color: _surfaceLow,
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ],
           const SizedBox(width: 18),
           const SizedBox(height: 34, child: VerticalDivider()),
           const CircleAvatar(

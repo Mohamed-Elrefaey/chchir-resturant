@@ -1,0 +1,64 @@
+name: Windows demo build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-demo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-demo:
+    name: Build Windows demo
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Make unzip available
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            choco install unzip -y --no-progress
+          fi
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.2'
+          cache: true
+
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+
+      - name: Get packages
+        run: flutter pub get
+
+      - name: Build release (demo mode)
+        run: flutter build windows --release --dart-define=DEMO_MODE=true
+
+      - name: Zip the release folder
+        run: Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath RestoPOS-windows-demo.zip
+
+      - name: Upload demo artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: RestoPOS-windows-demo
+          path: RestoPOS-windows-demo.zip
+          if-no-files-found: error
+
+      - name: Publish public demo release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view v1.0-demo --repo ${{ github.repository }} *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create v1.0-demo --repo ${{ github.repository }} --target ${{ github.sha }} --title "RestoPOS demo build" --notes "Windows demo build of RestoPOS. Printing is disabled in this demo."
+          }
+          gh release upload v1.0-demo RestoPOS-windows-demo.zip --repo ${{ github.repository }} --clobber
